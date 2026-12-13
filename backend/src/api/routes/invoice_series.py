@@ -54,7 +54,7 @@ def _format_series_for_fy(
     if target_fy is None:
         target_fy = _series_fy(db, series, company)
 
-    if target_fy is None:
+    if target_fy is None or target_fy.start_date is None:
         return series
 
     active_fy = get_active_fy(db, company_id=company.id)
@@ -62,7 +62,6 @@ def _format_series_for_fy(
     if (
         active_fy is None
         or active_fy.start_date is None
-        or target_fy.start_date is None
         or active_fy.start_date <= target_fy.start_date
     ):
         return series
@@ -178,29 +177,63 @@ def update_invoice_series(
 
     format_changed = format_of(series) != format_before
     target_fy = _series_fy(db, series, active_company)
-    format_series = _format_series_for_fy(
-        db,
-        series,
-        active_company,
-        target_fy,
-    )
 
-    if (
-        format_changed
-        and _reaches_gstr1(series, active_company)
-    ):
+    # Validate GSTR-1 limits whenever the numbering format changes.
+    if format_changed and _reaches_gstr1(series, active_company):
         problem = gstr1_number_problem(
             series,
             target_fy,
-            format_series=format_series,
         )
+
+        # The active FY's format is also used for backdated documents.
+        # Validate that format against every earlier financial year.
+        active_fy = get_active_fy(
+            db,
+            company_id=active_company.id,
+        )
+
+        if (
+            not problem
+            and active_fy is not None
+            and active_fy.start_date is not None
+            and series.financial_year_id == active_fy.id
+        ):
+            other_years = (
+                db.query(InvoiceSeries)
+                .filter(
+                    InvoiceSeries.company_id == active_company.id,
+                    InvoiceSeries.voucher_type == series.voucher_type,
+                    InvoiceSeries.id != series.id,
+                )
+                .all()
+            )
+
+            for other in other_years:
+                other_fy = _series_fy(db, other, active_company)
+
+                if (
+                    other_fy is not None
+                    and other_fy.start_date is not None
+                    and active_fy.start_date > other_fy.start_date
+                ):
+                    problem = gstr1_number_problem(
+                        other,
+                        other_fy,
+                        series,
+                    )
+
+                    if problem:
+                        break
 
         if problem:
             db.rollback()
-            raise HTTPException(status_code=400, detail=problem)
+            raise HTTPException(
+                status_code=400,
+                detail=problem,
+            )
 
-    # Sales and purchase bills share one number space. Refuse a format
-    # change that would cause their generated numbers to overlap.
+    # Sales and purchase bills share one number space.
+    # Refuse format changes that could cause their numbers to overlap.
     if format_changed:
         conflict = shared_number_conflict(
             db,
@@ -210,7 +243,10 @@ def update_invoice_series(
 
         if conflict:
             db.rollback()
-            raise HTTPException(status_code=400, detail=conflict)
+            raise HTTPException(
+                status_code=400,
+                detail=conflict,
+            )
 
     db.commit()
     db.refresh(series)

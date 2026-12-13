@@ -1,3 +1,4 @@
+
 """
 Unit tests for:
   - src.services.financial_year.get_fy_for_date
@@ -62,6 +63,10 @@ def make_series(
     s.pad_digits = pad_digits
     return s
 
+
+# ---------------------------------------------------------------------------
+# _seed_series_for_fy
+# ---------------------------------------------------------------------------
 
 class TestSeedSeriesForFy:
 
@@ -405,6 +410,8 @@ def _make_db_for_generate(
     active_series: InvoiceSeries | None = None,
     linked_fy: FinancialYear | None = None,
     existing_numbers: set[str] | None = None,
+    active_fy: FinancialYear | None = None,
+    target_fy: FinancialYear | None = None,
 ):
     """
     Build a mock database for generate_next_number.
@@ -412,17 +419,16 @@ def _make_db_for_generate(
     Query routing:
       1. Target FY series lookup.
       2. NULL FY fallback, if target series is missing.
-      3. Active FY series lookup for format settings.
-      4. FinancialYear lookup for the target FY label.
+      3. FinancialYear lookups.
+      4. Active FY series lookup for format borrowing.
       5. Duplicate-number checks.
     """
-
     series_call_count = {"n": 0}
 
     def query_side_effect(model):
-        from src.models.invoice import Invoice
-        from src.models.payment import Payment
-        from src.models.credit_note import CreditNote
+        from src.models.invoice import Invoice  # noqa: PLC0415
+        from src.models.payment import Payment  # noqa: PLC0415
+        from src.models.credit_note import CreditNote  # noqa: PLC0415
 
         mock_q = MagicMock()
 
@@ -455,15 +461,49 @@ def _make_db_for_generate(
             mock_q.filter.side_effect = filter_side
 
         elif model is FinancialYear:
-            inner = MagicMock()
-            inner.first.return_value = linked_fy
 
-            mock_q.filter.return_value = inner
+            def fy_filter(*args, **kwargs):
+                inner = MagicMock()
+
+                requested_id = next(
+                    (
+                        expression.right.value
+                        for expression in args
+                        if getattr(
+                            getattr(expression, "left", None),
+                            "key",
+                            None,
+                        ) == "id"
+                        and hasattr(
+                            getattr(expression, "right", None),
+                            "value",
+                        )
+                    ),
+                    None,
+                )
+
+                if (
+                    requested_id is not None
+                    and active_fy is not None
+                    and requested_id == active_fy.id
+                ):
+                    result = active_fy
+                elif (
+                    requested_id is not None
+                    and target_fy is not None
+                    and requested_id == target_fy.id
+                ):
+                    result = target_fy
+                else:
+                    result = linked_fy
+
+                inner.first.return_value = result
+                return inner
+
+            mock_q.filter.side_effect = fy_filter
 
             years = [linked_fy] if linked_fy is not None else []
-
             mock_q.order_by.return_value.all.return_value = years
-            inner.order_by.return_value.all.return_value = years
 
         elif (
             model is Invoice.id
@@ -473,7 +513,6 @@ def _make_db_for_generate(
 
             def dup_filter(*args):
                 inner = MagicMock()
-
                 expr = args[0] if args else None
 
                 value = getattr(
@@ -489,7 +528,6 @@ def _make_db_for_generate(
                 )
 
                 inner.first.return_value = (1,) if taken else None
-
                 return inner
 
             mock_q.filter.side_effect = dup_filter
@@ -613,6 +651,8 @@ class TestGenerateNextNumber:
             target_series=target,
             active_series=active,
             linked_fy=past_fy,
+            active_fy=active_fy,
+            target_fy=past_fy,
         )
 
         result = generate_next_number(
@@ -624,11 +664,11 @@ class TestGenerateNextNumber:
 
         assert result == "RES-2024-25-001"
         assert target.next_sequence == 2
+        assert active.next_sequence == 1
 
-    def test_forward_dated_uses_target_fy_format_settings(self):
+    def test_active_fy_older_than_bill_date_uses_target_fy_format(self):
         """
-        When the active FY is older than the target FY, do not borrow
-        the active FY's format settings.
+        A forward-dated invoice uses the newer target FY's own format.
         """
 
         active_fy = make_fy(
@@ -649,21 +689,23 @@ class TestGenerateNextNumber:
         target = make_series(
             1,
             financial_year_id=10,
-            prefix="NEW",
+            prefix="FUTURE",
             year_format="FY",
         )
 
         active = make_series(
             2,
             financial_year_id=9,
-            prefix="OLD",
-            year_format="MM-YYYY",
+            prefix="ACTIVE",
+            year_format="FY",
         )
 
         db = _make_db_for_generate(
             target_series=target,
             active_series=active,
             linked_fy=target_fy,
+            active_fy=active_fy,
+            target_fy=target_fy,
         )
 
         result = generate_next_number(
@@ -673,7 +715,7 @@ class TestGenerateNextNumber:
             active_financial_year_id=9,
         )
 
-        assert result == "NEW-2025-26-001"
+        assert result == "FUTURE-2025-26-001"
         assert target.next_sequence == 2
         assert active.next_sequence == 1
 
@@ -763,6 +805,14 @@ class TestGenerateNextNumber:
             date(2025, 3, 31),
         )
 
+        active_fy = make_fy(
+            10,
+            "2025-26",
+            date(2025, 4, 1),
+            date(2026, 3, 31),
+            is_active=True,
+        )
+
         target = make_series(
             1,
             financial_year_id=9,
@@ -782,6 +832,8 @@ class TestGenerateNextNumber:
             target_series=target,
             active_series=active,
             linked_fy=past_fy,
+            active_fy=active_fy,
+            target_fy=past_fy,
         )
 
         generate_next_number(
